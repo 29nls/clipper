@@ -1,35 +1,41 @@
-/**
- * Next.js Middleware for Clipper Authentication
- * Integrates Better Auth with Next.js App Router
- * 
- * Protects routes and manages auth state
- * Aligned with 09-SAAS-ARCHITECTURE.md §6 Auth Architecture
- */
+import { NextResponse, type NextRequest } from "next/server";
+import { importSPKI, jwtVerify } from "jose";
 
-import { auth } from '@/auth/better-auth';
+// Edge-safe verification. Keep node:crypto / @node-rs/argon2 out of this file,
+// or the middleware bundle fails to build. Deep auth stays in the route handlers.
+const PUBLIC = [
+  /^\/$/,
+  /^\/(login|register|forgot-password|reset-password)(\/|$)/,
+  /^\/(pricing|features|blog|docs|about|privacy|terms|download)(\/|$)/,
+  /^\/api\/v1\/auth\//,
+  /^\/api\/v1\/experiments(\/|$)/,
+];
 
-// Export config from Better Auth for Next.js config usage
 export const config = {
-  matcher: [
-    '/((?!_next|api|static|sitemap|robots).)*',
-  ],
+  matcher: ["/((?!_next|static|favicon\\.ico).*)"],
 };
 
-// Default middleware - protects all routes
-export default auth();
+// ponytail: /api/v1/experiments stays public because docs/07 §16 doesn't gate it yet;
+// move it behind the admin role check when docs/11-ADMIN-PANEL.md permissions land.
+export async function middleware(request: NextRequest) {
+  const { pathname } = request.nextUrl;
+  if (PUBLIC.some((re) => re.test(pathname))) return NextResponse.next();
 
-// Optional: Specific route handlers
-// export const GET = auth(requireAuth);
-// export const POST = auth(requireAuth);
+  const token = request.cookies.get("access_token")?.value;
+  if (token) {
+    try {
+      const pem = (process.env.JWT_PUBLIC_KEY ?? "").replace(/\\n/g, "\n");
+      if (!pem) throw new Error("JWT_PUBLIC_KEY missing");
+      const key = await importSPKI(pem, "RS256");
+      await jwtVerify(token, key, { algorithms: ["RS256"] });
+      return NextResponse.next();
+    } catch {
+      // fall through to redirect
+    }
+  }
 
-// Protected route example
-// export async function GET(request: Request) {
-//   const user = await auth();
-//   if (!user) return new Response('Unauthorized', { status: 401 });
-//   // ... handler
-// }
-
-// Public routes (no auth required)
-// - /, /login, /register, /forgot-password
-// - /pricing, /features, /blog, /docs
-// - /about, /privacy, /terms, /download
+  const url = request.nextUrl.clone();
+  url.pathname = "/login";
+  url.search = `?next=${encodeURIComponent(pathname)}`;
+  return NextResponse.redirect(url);
+}

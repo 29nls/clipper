@@ -1,8 +1,8 @@
 // Prisma Schema for Clipper Web SaaS
-// Extended with Better Auth user fields
+// Auth domain aligned with docs/13-SECURITY.md §2 and docs/04-DATABASE-SCHEMA.md
 
 generator client {
-  provider "prisma-client-js"
+  provider = "prisma-client-js"
 }
 
 datasource db {
@@ -10,123 +10,213 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+enum Plan {
+  free
+  starter
+  pro
+  business
+}
+
 // ═══════════════════════════════════════════════
 // Extended User Model (Better Auth Integration)
 // ═══════════════════════════════════════════════
 
 model User {
-  id              String     @id @default(uuid())
-  email           String     @unique @email
-  emailVerified   DateTime?
-  password        String
-
-  // Better Auth extended fields
-  betterAuthUserId String     @unique @map("better_auth_user_id")
+  id               String    @id @default(uuid())
+  email            String    @unique
+  emailVerified    DateTime?
+  // External IdP subject (OAuth). Null for local email/password accounts;
+  // passwords live in UserCredential so this model has no auth secret.
+  betterAuthUserId String?   @unique @map("better_auth_user_id")
 
   // Extended user profile fields
-  fullName        String?    @db.VarChar(191)
-  company         String?    @db.VarChar(191)
-  plan            Enum       ["free", "starter", "pro", "business"] @default("free") @db.VarChar(32)
-  credits         Integer    @default(100)
-  subscriptionId  String?    @db.VarChar(191)
-  lastLoginAt     DateTime?
+  fullName       String?   @db.VarChar(191)
+  company        String?   @db.VarChar(191)
+  plan           Plan      @default(free)
+  credits        Int       @default(100)
+  subscriptionId String?   @db.VarChar(191)
+  lastLoginAt    DateTime?
 
   // Timestamps
-  createdAt       DateTime   @default(now)
-  updatedAt       DateTime   @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   // Relations
-  clips           Clip[]
-  aiJobs          AIJob[]
-  // ... existing relations
+  clips         Clip[]
+  aiJobs        AIJob[]
+  credential    UserCredential?
+  sessions      UserSession[]
+  oauthAccounts OAuthAccount[]
+  resetTokens   PasswordResetToken[]
+}
+
+// Auth: credentials with lockout tracking (docs/13-SECURITY.md §2.1)
+model UserCredential {
+  id                String    @id @default(uuid())
+  userId            String    @unique
+  passwordHash      String
+  passwordAlgorithm String    @default("argon2id")
+  passwordChangedAt DateTime  @default(now())
+  failedLoginCount  Int       @default(0)
+  lockedUntil       DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// Device-bound session; refresh tokens stored hashed (SHA-256), rotated
+model UserSession {
+  id            String         @id @default(uuid())
+  userId        String
+  deviceId      String?
+  ipAddress     String?
+  userAgent     String?
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  refreshTokens RefreshToken[]
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@index([revokedAt])
+}
+
+// Rotation chain: previous token marked used -> successor issued.
+// Reuse of a used token revokes the whole session (docs/13-SECURITY.md §2.2).
+model RefreshToken {
+  id        String    @id @default(uuid())
+  sessionId String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  session UserSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId])
+}
+
+// OAuth tokens at rest are AES-256-GCM ciphertext (docs/13-SECURITY.md §2.4)
+model OAuthAccount {
+  id               String   @id @default(uuid())
+  userId           String
+  provider         String // "google" | "github"
+  providerUserId   String
+  encryptedAccess  String
+  encryptedRefresh String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerUserId])
+  @@index([userId])
+}
+
+// Single-use reset token. Only the SHA-256 hash is stored, never the raw token
+// (docs/13-SECURITY.md §2.2 token-at-rest pattern).
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
 }
 
 // ═══════════════════════════════════════════════
-// Core Models (existing, referenced by User)
+// Core Models (Referenced by User)
 // ═══════════════════════════════════════════════
 
 model Clip {
-  id              String     @id @default(uuid())
-  user            User       @relation(fields: [userId], references: [id])
+  id              String   @id @default(uuid())
+  user            User     @relation(fields: [userId], references: [id])
   userId          String
   title           String
   description     String?
-  sourceVideo     String     // video ID or path
-  duration        Integer    // in seconds
-  aspectRatio     String     // e.g., "9:16", "16:9"
-  viralScore      Integer    // 0-100
-  status          String     // "processing", "completed", "failed"
-  creditsConsumed Integer    // how many credits used
-  createdAt       DateTime   @default(now)
-  updatedAt       DateTime   @updatedAt
+  sourceVideo     String // video ID or path
+  duration        Int // in seconds
+  aspectRatio     String // e.g., "9:16", "16:9"
+  viralScore      Int // 0-100
+  status          String // "processing", "completed", "failed"
+  creditsConsumed Int // how many credits used
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 
-  @@ index([userId])
-  @@ index([status])
+  @@index([userId])
+  @@index([status])
 }
 
 model AIJob {
-  id              String     @id @default(uuid())
-  user            User       @relation(fields: [userId], references: [id])
+  id              String    @id @default(uuid())
+  user            User      @relation(fields: [userId], references: [id])
   userId          String
-  jobType         String     // "title_generation", "subtitle", "thumbnail", etc.
-  status          String     // "pending", "processing", "completed", "failed"
-  inputParameters Json?      // flexible input for AI pipeline
-  outputResult    Json?      // AI output result
-  creditsCost     Integer    // credits consumed
+  jobType         String // "title_generation", "subtitle", "thumbnail", etc.
+  status          String // "pending", "processing", "completed", "failed"
+  inputParameters Json? // flexible input for AI pipeline
+  outputResult    Json? // AI output result
+  creditsCost     Int // credits consumed
   completedAt     DateTime?
-  createdAt       DateTime   @default(now)
+  createdAt       DateTime  @default(now())
 
-  @@ index([userId])
-  @@ index([status])
+  @@index([userId])
+  @@index([status])
 }
 
 // ═══════════════════════════════════════════════
 // A/B Experiment Models (Phase 3: Growth Experiments)
 // ═══════════════════════════════════════════════
 
-model A/BExperiment {
-  id          String     @id @default(uuid())
-  key         String     @unique   // e.g., "title_generator_v3", "thumbnail_style_a"
+model ABExperiment {
+  id          String  @id @default(uuid())
+  key         String  @unique // e.g., "title_generator_v3", "thumbnail_style_a"
   name        String
   description String?
-  
+
   // Experiment configuration
-  status      String     // "draft", "running", "paused", "completed", "archived"
-  strategy    String     // "percentage", "user_list", "feature_flag"
-  
+  status   String @default("draft") // "draft", "running", "paused", "completed", "archived"
+  strategy String @default("percentage") // "percentage", "user_list", "feature_flag"
+
   // Traffic split
-  percentage  Float?     // 0-100 for percentage-based
-  userIds     String[]?  // for user_list strategy
-  
+  percentage Float? // 0-100 for percentage-based
+  userIds    String[] // for user_list strategy (Postgres array; empty by default)
+
   // Experiment metadata
-  metric      String     // primary success metric
-  variantA    String     // e.g., "prompt_v3"
-  variantB    String     // e.g., "prompt_v4"
-  
+  metric   String // primary success metric
+  variantA String // e.g., "prompt_v3"
+  variantB String // e.g., "prompt_v4"
+
   // Results tracking
-  sampleSize  Integer    // number of users participated
-  conversions Integer    // conversions for primary metric
-  startedAt   DateTime
+  sampleSize  Int       @default(0) // number of users participated
+  conversions Int       @default(0) // conversions for primary metric
+  startedAt   DateTime  @default(now())
   completedAt DateTime?
-  
+
   // Audit
-  createdBy   String
-  createdAt   DateTime @default(now)
-  updatedAt   DateTime @updatedAt
-  
-  // Indexes
-  @@ index([key])
+  createdBy String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
 }
 
-model A/BExperimentUser {
-  id         String @id @default(uuid())
-  experiment String     // reference to A/BExperiment.key
-  userId     String    // who is in this experiment
-  variant    String    // "A" or "B"
-  assignedAt DateTime   // when assigned
-  converted   Boolean   // did they convert on the metric?
-  
-  unique([experiment, userId])
+model ABExperimentUser {
+  id         String   @id @default(uuid())
+  experiment String // reference to ABExperiment.key
+  userId     String // who is in this experiment
+  variant    String // "A" or "B"
+  assignedAt DateTime @default(now())
+  converted  Boolean  @default(false) // did they convert on the metric?
+
+  // One assignment row per (experiment, userId); assignVariant upserts on this
+  @@unique([experiment, userId])
+  @@index([userId])
 }
 
 // ═══════════════════════════════════════════════

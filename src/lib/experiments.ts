@@ -13,7 +13,7 @@
  */
 
 import { prisma } from '@/db';
-import { ExperimentMetric, ExperimentStrategy } from '@/types/experiments';
+import type { ExperimentMetric, ExperimentStrategy } from '@/types/experiments';
 
 /**
  * Assign a user to an experiment variant
@@ -28,20 +28,17 @@ export async function assignVariant(
   userId: string
 ): Promise<'A' | 'B'> {
   // Check if experiment is active
-  const experiment = await prisma.aBExperiment.findUnique({
-    where: { key },
-    status: 'running',
-  });
+  const experiment = await prisma.aBExperiment.findUnique({ where: { key } });
 
-  if (!experiment) {
-    // No active experiment → return default variant A
+  // No experiment at all, or it exists but isn't running → default variant A.
+  if (!experiment || experiment.status !== 'running') {
     return 'A';
   }
 
   let variant: 'A' | 'B';
 
   // Determine variant based on strategy
-  switch (experiment.strategy) {
+  switch (experiment.strategy as ExperimentStrategy) {
     case 'percentage':
       // Sticky hash-based assignment
       // Hash userId to a percentile 0-100, assign to A if below threshold
@@ -65,15 +62,18 @@ export async function assignVariant(
       variant = 'A';
   }
 
-  // Record assignment (best-effort, non-blocking)
+  // Record assignment (best-effort, non-blocking). Upsert keeps the sticky
+  // variant stable across repeat calls instead of tripping the (experiment,userId) unique.
   try {
-    await prisma.aBExperimentUser.create({
-      data: {
+    await prisma.aBExperimentUser.upsert({
+      where: { experiment_userId: { experiment: key, userId } },
+      create: {
         experiment: key,
         userId,
         variant,
         assignedAt: new Date(),
       },
+      update: {},
     });
   } catch (error) {
     // Assignment logging failure - non-blocking, continue with variant
@@ -114,34 +114,27 @@ export async function recordConversion(
   converted: boolean
 ): Promise<void> {
   // Find the user's experiment record
-  const record = await prisma.aBExperimentUser.findFirst({
-    where: {
-      experiment: experimentKey,
-      userId,
-    },
+  const record = await prisma.aBExperimentUser.findUnique({
+    where: { experiment_userId: { experiment: experimentKey, userId } },
   });
 
-  if (record) {
-    // Update conversion status
-    await prisma.aBExperimentUser.update({
+  if (!record) return;
+
+  if (record.converted === converted) return; // idempotent: no double counting
+
+  await prisma.$transaction([
+    prisma.aBExperimentUser.update({
       where: { id: record.id },
       data: { converted },
-    });
-  }
-
-  // Update experiment stats (increment sample size and optionally conversions)
-  const incrementData: any = {
-    sampleSize: { increment: 1 },
-  };
-
-  if (converted) {
-    incrementData.conversions = { increment: 1 };
-  }
-
-  await prisma.aBExperiment.update({
-    where: { key: experimentKey },
-    data: incrementData,
-  });
+    }),
+    // Only move the counter when the flag actually flips (and never below 0).
+    prisma.aBExperiment.update({
+      where: { key: experimentKey },
+      data: {
+        conversions: { increment: converted ? 1 : -1 },
+      },
+    }),
+  ]);
 }
 
 /**
@@ -157,6 +150,12 @@ export async function getExperimentStats(
   conversionRate: number;
   variantACount: number;
   variantBCount: number;
+  variantASamples: number;
+  variantBSamples: number;
+  variantAConversions: number;
+  variantBConversions: number;
+  variantAConversionRate: number;
+  variantBConversionRate: number;
   metric: string;
   status: string;
 }> {
@@ -170,6 +169,12 @@ export async function getExperimentStats(
       conversionRate: 0,
       variantACount: 0,
       variantBCount: 0,
+      variantASamples: 0,
+      variantBSamples: 0,
+      variantAConversions: 0,
+      variantBConversions: 0,
+      variantAConversionRate: 0,
+      variantBConversionRate: 0,
       metric: '',
       status: 'not_found',
     };
@@ -182,16 +187,26 @@ export async function getExperimentStats(
 
   const variantA = users.filter((u) => u.variant === 'A').length;
   const variantB = users.filter((u) => u.variant === 'B').length;
-  const conversions = users.filter((u) => u.converted).length;
-
-  const conversionRate =
-    users.length > 0 ? conversions / users.length : 0;
+  const convertedA = users.filter(
+    (u) => u.variant === 'A' && u.converted
+  ).length;
+  const convertedB = users.filter(
+    (u) => u.variant === 'B' && u.converted
+  ).length;
+  const conversions = convertedA + convertedB;
 
   return {
     sampleSize: users.length,
-    conversionRate,
+    // Pooled rate; per-variant rates below are what the winner test compares.
+    conversionRate: users.length > 0 ? conversions / users.length : 0,
     variantACount: variantA,
     variantBCount: variantB,
+    variantASamples: variantA,
+    variantBSamples: variantB,
+    variantAConversions: convertedA,
+    variantBConversions: convertedB,
+    variantAConversionRate: variantA > 0 ? convertedA / variantA : 0,
+    variantBConversionRate: variantB > 0 ? convertedB / variantB : 0,
     metric: experiment.metric,
     status: experiment.status,
   };
@@ -237,19 +252,18 @@ export async function completeExperiment(
 }> {
   const stats = await getExperimentStats(experimentKey);
 
-  const sampleSizeA = stats.variantACount;
-  const sampleSizeB = stats.variantBCount;
-  const conversionRateA = stats.conversionRate;
-  const conversionRateB = stats.sampleSize > 0 
-    ? (stats.conversionRate * stats.sampleSize / (stats.sampleSize / 2) || 0)
-    : 0;
+  const sampleSizeA = stats.variantASamples;
+  const sampleSizeB = stats.variantBSamples;
+  const conversionRateA = stats.variantAConversionRate;
+  const conversionRateB = stats.variantBConversionRate;
 
   // Simplified significance check (Z-test for proportions)
   let significant = false;
+  let absoluteDiff = 0;
   let winner: 'A' | 'B' | 'none' | 'inconclusive' = 'inconclusive';
 
   if (stats.sampleSize >= minimumSampleSize) {
-    const absoluteDiff = Math.abs(conversionRateA - conversionRateB);
+    absoluteDiff = Math.abs(conversionRateA - conversionRateB);
     
     // Simple significance check
     if (absoluteDiff >= minimumConversionRateDiff) {
@@ -349,22 +363,12 @@ export function validateExperimentConfig(
   };
 }
 
-// Export type enum for use in types
-export enum ExperimentStrategy {
-  PERCENTAGE = 'percentage',
-  USER_LIST = 'user_list',
-  FEATURE_FLAG = 'feature_flag',
-}
-
-// Export enum for experiment metrics
-export enum ExperimentMetric {
-  CLIP_CREATED = 'clip_created',
-  SUBTITLE_EDITED = 'subtitle_edited',
-  TITLE_GENERATED = 'title_generated',
-  DESCRIPTION_GENERATED = 'description_generated',
-  HASHTAG_ADDED = 'hashtag_added',
-  RENDER_COMPLETED = 'render_completed',
-  CREDITS_CONSUMED = 'credits_consumed',
-  SUBSCRIPTION_UPGRADE = 'subscription_upgrade',
-  CHURN_PREVENTION = 'churn_prevention',
-}
+export const experimentService = {
+  assignVariant,
+  recordConversion,
+  getExperimentStats,
+  isExperimentActive,
+  completeExperiment,
+  getUserExperimentAssignments,
+  validateExperimentConfig,
+};
